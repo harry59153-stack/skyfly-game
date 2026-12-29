@@ -1,6 +1,7 @@
-const express = require('express');
-const http = require('http');
-const { Server } = require('socket.io');
+const express = require("express");
+const http = require("http");
+const path = require("path");
+const { Server } = require("socket.io");
 
 const app = express();
 const server = http.createServer(app);
@@ -9,90 +10,131 @@ const io = new Server(server);
 const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS = 100;
 
-let roundId = 1;
-let multiplier = 1;
-let roundState = 'waiting';
-let players = 0;
-let countdown = 5;
-let crashAt = 2 + Math.random() * 5;
+app.use(express.static(path.join(__dirname, "public")));
 
-app.use(express.static('public'));
-
-app.get('/health', (req, res) => {
-  res.json({ ok: true, game: 'SkyFly' });
+app.get("/health", (req, res) => {
+  res.json({ ok: true, game: "SkyFly" });
 });
 
-function snapshot() {
+let roundId = 1;
+let multiplier = 1;
+let phase = "waiting";
+let crashAt = 2 + Math.random() * 5;
+let history = [];
+const players = new Map();
+
+function getState() {
   return {
     roundId,
-    multiplier: Number(multiplier.toFixed(2)),
-    roundState,
-    players,
-    countdown
+    multiplier,
+    phase,
+    online: players.size,
+    history
   };
 }
 
+function sendLeaderboard() {
+  const rows = [...players.values()]
+    .map(p => ({ name: p.name, points: p.points }))
+    .sort((a, b) => b.points - a.points)
+    .slice(0, 10);
+
+  io.emit("leaderboard", rows);
+}
+
+function sendState() {
+  io.emit("state", getState());
+}
+
 function startRound() {
-  roundState = 'waiting';
+  phase = "waiting";
   multiplier = 1;
-  countdown = 5;
   crashAt = 2 + Math.random() * 5;
 
-  io.emit('round', snapshot());
+  sendState();
 
-  const timer = setInterval(() => {
-    countdown--;
-    io.emit('round', snapshot());
-
-    if (countdown <= 0) {
-      clearInterval(timer);
-      runRound();
-    }
-  }, 1000);
+  setTimeout(runRound, 5000);
 }
 
 function runRound() {
-  roundState = 'running';
+  phase = "flying";
   const started = Date.now();
+
+  sendState();
 
   const timer = setInterval(() => {
     multiplier = Math.exp((Date.now() - started) / 1000 * 0.12);
 
     if (multiplier >= crashAt) {
       multiplier = crashAt;
-      roundState = 'crashed';
-      io.emit('round', snapshot());
+      phase = "ended";
+
+      history.unshift({ roundId, multiplier });
+      history = history.slice(0, 10);
+
+      sendState();
       clearInterval(timer);
 
       setTimeout(() => {
         roundId++;
         startRound();
       }, 3500);
+
       return;
     }
 
-    io.emit('round', snapshot());
+    sendState();
   }, 100);
 }
 
-io.on('connection', (socket) => {
-  if (players >= MAX_PLAYERS) {
-    socket.emit('server-full');
+io.on("connection", socket => {
+  if (players.size >= MAX_PLAYERS) {
+    socket.emit("full", { message: "सर्वर पर अभी जगह नहीं है।" });
     socket.disconnect(true);
     return;
   }
 
-  players++;
-  io.emit('players', { players });
-  socket.emit('round', snapshot());
+  const player = {
+    name: "खिलाड़ी " + (players.size + 1),
+    points: 1000,
+    collectedRound: 0
+  };
 
-  socket.on('disconnect', () => {
-    players = Math.max(0, players - 1);
-    io.emit('players', { players });
+  players.set(socket.id, player);
+
+  socket.emit("welcome", {
+    points: player.points,
+    state: getState()
+  });
+
+  sendState();
+  sendLeaderboard();
+
+  socket.on("collect", () => {
+    if (phase !== "flying") return;
+    if (player.collectedRound === roundId) return;
+
+    const award = Math.floor(100 * multiplier);
+
+    player.points += award;
+    player.collectedRound = roundId;
+
+    socket.emit("collected", {
+      points: player.points,
+      award
+    });
+
+    sendLeaderboard();
+  });
+
+  socket.on("disconnect", () => {
+    players.delete(socket.id);
+    sendState();
+    sendLeaderboard();
   });
 });
 
 server.listen(PORT, () => {
-  console.log('SkyFly server listening on port ' + PORT);
+  console.log("SkyFly server running on port " + PORT);
   startRound();
 });
